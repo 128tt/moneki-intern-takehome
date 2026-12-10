@@ -136,3 +136,71 @@ python eval/run_eval.py --base-url http://127.0.0.1:8000 --questions eval/public
 - 帮我写了自造数据的回归测试（第 5、6 条），比对着真实库断言更稳，换数据也不会红。
 
 **结论：** AI 擅长“读得快、写验证脚本快”，但**判断根因必须自己验证**——两次都是靠“打印中间结果”纠正了它的猜测，而不是靠它说得有道理。
+
+
+---
+
+# 第二轮（12 月 11 日）
+
+第一轮结果：基础 33 / 34，进阶 0 / 8。下面四类问题，每一类都是先自造数据复现、再改的。
+构造方式统一放在 `starter/tests/test_round2.py`，用临时目录造知识库和 SQLite，不依赖 `data/` 与 `knowledge_base/`。
+第二轮开始前公开题仍是 22 / 22；第二轮修完后再跑一次，仍然是 22 / 22（没有为了进阶题牺牲基础题）。
+
+## R2-1 门店别名搜不到“只声明适用门店”的通知
+
+| 项 | 内容 |
+|---|---|
+| **现象** | 构造：在 KB-003 的门店表里给 S04 加别名“三明治店”，再加一份通知（YAML 头 `stores: [S04]`，正文“自 2026-08-22 起，周五、周六营业至 22:00”，正文里不写 S04）。重建后检索“三明治店周五开到几点”，KB-090 不在结果里。 |
+| **假设** | ① 别名表没解析到新增的别名；② 解析到了但查询扩写没带上门店编号；③ 通知正文没有 S04，索引里根本没有这个词。 |
+| **验证** | 打印 `aliases.variants("Arigato Sando")` → `["Arigato Sando", "阿里嘎多", "AS"]`，**没有 S04**；再打印 KB-090 的 `chunk.text` → 只有标题和正文，**也没有 S04**。两条都成立，所以是“查询侧和索引侧都没有编号”的双向缺失。 |
+| **根因** | ① `kbqa/aliases.py:variants()` 只返回别名列表，忽略 `store_code_of`；② `kbqa/chunker.py:emit()` 的标题前缀只有文档标题和章节，没有 YAML 头里的 `stores`。 |
+| **修复** | commit `R2-1`：`variants()` 追加门店编号；`chunker` 把 `stores` 前缀进**进索引的文本**（`source_text` 不变，引用仍然逐字可核对）。`INDEX_VERSION` 升到 `bm25-4` 让旧缓存失效。 |
+| **回归测试** | `test_store_alias_expands_to_store_code`、`test_notice_that_only_declares_stores_is_retrievable`。修复前第一条断言直接失败（缺 S04）。 |
+
+## R2-2 金额为 0 的明细被当成有效销售
+
+| 项 | 内容 |
+|---|---|
+| **现象** | 构造 5 行：`20.00`、`0.00`、`¥0.00`、`0`、`-5.00`。期望 `valid_sales_rows=2`、`orders=1`、6-02 那天 `aov=null`；实际分别是 5、3、0。 |
+| **假设** | ① 清洗阶段就留下来了；② 清洗没错，是指标 SQL 没排除。 |
+| **验证** | 直接跑 `build_clean_db`，打印 `kept_rows` = 5，说明**清洗就没剔除**；再看 `clean_rows`，只剔除“金额解析不了”的行，`0` 能解析成 0 分，于是被保留。`valid_sales_rows` 数的是 `sales_clean` 行数，所以一起错。 |
+| **根因** | `kbqa/cleaning.py:clean_rows` 缺少“0 元行”规则。KB-001 §4 的定义：销售行是 `amount > 0`，退款行是 `amount < 0`，`amount = 0` 两者都不是，既不算销售也不算退款，不该进指标。 |
+| **修复** | commit `R2-2`：`clean_rows` 增加 `7_zero_amount` 剔除规则，`CleaningReport` 里同步增加这一项计数。 |
+| **回归测试** | `test_zero_amount_rows_are_not_valid_sales`、`test_zero_amount_rows_do_not_create_orders`。修复前 `valid_sales_rows` 返回 5，断言等于 2 直接失败。 |
+
+## R2-3 `doc_id` 取了 YAML 头，没取文件名
+
+| 项 | 内容 |
+|---|---|
+| **现象** | 构造 `KB-074_新版通知.md`，YAML 头里写 `doc_id: KB-047`。加载后文档编号变成 `KB-047`，检索结果也返回 KB-047。 |
+| **假设** | ① 文件名正则没匹配上；② 匹配上了但被 YAML 头覆盖。 |
+| **验证** | 打印 `_DOC_ID.match("KB-074_新版通知.md")` → 命中；再看 `load_document`，`doc_id = meta.get("doc_id") or match.group(1)`，**YAML 头优先**。 |
+| **根因** | `kbqa/loader.py:load_document` 的优先级写反了。契约开头的约定：`doc_id` 指知识库**文件名**开头的编号，与文件格式无关；YAML 头只是副本，可能写错。 |
+| **修复** | commit `R2-3`：改成文件名优先，没有编号时才退回 YAML 头。 |
+| **回归测试** | `test_doc_id_comes_from_filename`。修复前返回 `["KB-047"]`，断言 `["KB-074"]` 失败。 |
+
+## R2-4 问“当时有效”的规定时，没有按生效日期挑版本
+
+| 项 | 内容 |
+|---|---|
+| **现象** | 构造 KB-012（2025-10-01 生效，2026-06-15 被 KB-013 取代）与 KB-013（2026-06-15 生效）。检索“2026年5月的时候外卖订单的退款期限是多久”，只返回 KB-013；期望 KB-012。 |
+| **假设** | ① 已废止的文档被元数据过滤掉了；② 过滤放开了，但排序没有按时间；③ 问句里的时间根本没被解析。 |
+| **验证** | 打印 `_eligible("KB-012", ...)` → `"该版本自 2026-06-15 起已被 KB-013 取代"`，说明是第 ① 类；再看 `wants_historical("2026年5月的时候…")` → **False**，因为词表里只有“以前/旧版/原版”这类词，没有“某年某月的时候”。所以过滤没被放开。 |
+| **根因** | `kbqa/retriever.py:search()` 只用 `wants_historical(query)` 判断是否按历史口径检索；而 `_history_factor()` 只看“是否被取代”，不看**问题指的是哪一天**，所以即使放开了，也分不清 5 月该出 v1、7 月该出 v2。 |
+| **修复** | commit `R2-4`：`search()` 先用 `parse_time()` 解析时间窗，窗口结束日期早于“今天”就按历史口径处理，并把 `as_of` 定在窗口结束日；`_history_factor()` 改成按 `effective_from` 与“被取代日期”判断该版本在 `as_of` 那天是否有效（有效 1.6 / 未生效或已废止 0.4）。 |
+| **回归测试** | `test_query_about_may_returns_v1`（5 月 → KB-012）、`test_query_about_july_returns_v2`（7 月 → KB-013）、`test_query_about_july_still_returns_superseded_version`（再出 KB-014 后，7 月仍出已废止的 KB-013）。修复前第一条只返回 `["KB-013"]`。 |
+
+## 附带发现：测试的“绿”有一部分是假的
+
+第一轮 `tests/conftest.py` 直接把 `Retriever.search` **类方法**换成了固定返回。
+这个替换在整个 pytest 进程里一直有效，导致同进程里新建的 `Retriever` 也拿到假的 search——
+第二轮的检索用例一开始“单独跑全过、一起跑全挂”，就是被它带偏的。
+改成只替换**服务实例上**的 `retriever.search`，类方法保持原样。
+这不是业务 bug，但能解释“为什么交接文档说测试全绿、线上却是错的”。
+
+## 第二轮 AI 用法
+
+这四类问题我都是先用 AI 把相关的 4 个文件读了一遍（`aliases.py` / `chunker.py` / `cleaning.py` / `retriever.py`），
+**然后自己写复现用例**。AI 在 R2-4 上给错过一次判断：它认为“已废止文档被过滤”是唯一原因，建议直接把 `_eligible` 里的历史判断去掉。
+我先打印了 `wants_historical` 的返回值，发现它根本返回 False——**过滤压根没被放开，不是放开得不够**。
+如果照它说的改，会把“没问历史”的普通查询也放进旧版本，属于修一个坏两个。

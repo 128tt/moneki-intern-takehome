@@ -1,4 +1,4 @@
-"""检索：打分、按元数据过滤、取 top-k。"""
+﻿"""检索：打分、按元数据过滤、取 top-k。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import Optional
 from .entities import wants_historical
 from .index import BM25Index, load_index
 from .sanitize import sanitize
+from .timeparse import parse_time
 from .tokenizer import content_tokens, tokenize
 
 ALIAS_WEIGHT = 0.6
@@ -184,12 +185,24 @@ class Retriever:
             expansions.extend(variants)
         return merged, expansions
 
-    def _history_factor(self, doc_id: str, historical: Optional[bool]) -> float:
-        """问旧口径时，已废止的那一版才是答案，给它加权。"""
+    def _history_factor(
+        self, doc_id: str, historical: Optional[bool], as_of: date
+    ) -> float:
+        """问“当时有效”的规定时，按 as_of 那天的生效区间挑版本。
+
+        KB-012（2025-10-01 生效，2026-06-15 被取代）与 KB-013（2026-06-15 生效）
+        在问“2026 年 5 月”时应该出 v1，问“2026 年 7 月”时应该出 v2。
+        """
         if not historical:
             return 1.0
         meta = self.index.docs_meta.get(doc_id, {})
-        return 1.6 if meta.get("superseded_by") else 0.8
+        starts = meta.get("effective_from")
+        ends = self._effective_to.get(doc_id)
+        if starts and starts > as_of.isoformat():
+            return 0.4  # 那时还没生效
+        if ends and as_of.isoformat() >= ends:
+            return 0.4  # 那时已经废止
+        return 1.6 if ends else 0.8
 
     def _store_concepts(self, query: str) -> list[str]:
         import re
@@ -240,7 +253,16 @@ class Retriever:
         as_of = as_of or self.today
         if historical is None:
             # `/api/retrieve` 没有规划器，问句里的“旧口径/以前”只能在这里认。
-            historical = wants_historical(query)
+            # “2026 年 5 月的时候”这类问法没有“以前”字样，但问的是当时的版本，
+            # 所以先把时间窗解析出来：结束日期早于今天，就按“当时有效”处理。
+            spec = parse_time(query, self.today)
+            window = spec.window
+            if window and window[1] < self.today.isoformat():
+                historical = True
+                if as_of == self.today:
+                    as_of = date.fromisoformat(window[1])
+            else:
+                historical = wants_historical(query)
         allowed: set[int] = set()
         filtered: list[dict] = []
         excluded: set[str] = set()
@@ -269,7 +291,7 @@ class Retriever:
                 (
                     total
                     * self._multiplier(doc_id, as_of, store_id, year, window, numeric)
-                    * self._history_factor(doc_id, historical),
+                    * self._history_factor(doc_id, historical, as_of),
                     position,
                 ),
             )

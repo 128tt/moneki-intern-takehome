@@ -129,7 +129,13 @@ def chunk_document(document: Document) -> list[Chunk]:
 
     def prefix() -> str:
         parts = [document.title] + heading_path
-        return " > ".join(part for part in parts if part)
+        head = " > ".join(part for part in parts if part)
+        # 只在 YAML 头里声明适用门店的通知，正文通常不写编号；
+        # 把编号放进进索引的文本（source_text 不动，引用仍然逐字可核对），
+        # 这样“三明治店/阿里嘎多/S04”这类问题才检索得到它。
+        if document.stores_explicit and document.stores:
+            head = " ".join(document.stores) + " " + head
+        return head
 
     def emit(source_text: str, kind: str, table_header: Optional[list[str]] = None) -> None:
         counter[0] += 1

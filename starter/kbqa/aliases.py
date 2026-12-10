@@ -52,7 +52,17 @@ class AliasTable:
         return self.canonical_of.get(normalise(phrase), phrase)
 
     def variants(self, canonical: str) -> list[str]:
-        return self.aliases_of.get(canonical, [canonical])
+        """数据库写法 -> 全部可检索写法，含它自己的门店编号。
+
+        只声明适用门店的通知，正文里往往不写 S04，靠编号才检索得到。
+        """
+        names = self.aliases_of.get(canonical)
+        if names is None:
+            names = [canonical]
+        code = self.store_code_of.get(canonical)
+        if code and code not in names:
+            names = list(names) + [code]
+        return names
 
     def mentions(self, text: str) -> list[str]:
         """文本里出现了哪些（别名或数据库写法所指的）对象，按出现位置排序。

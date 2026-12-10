@@ -1,4 +1,4 @@
-"""把原始 sales 导进 var/clean.db，指标都查这张表。"""
+﻿"""把原始 sales 导进 var/clean.db，指标都查这张表。"""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ REMOVAL_REASONS = (
     "4_store_not_in_stores",
     "5_product_not_in_products",
     "6_duplicate_row",
+    "7_zero_amount",
 )
 
 
@@ -124,6 +125,10 @@ def clean_rows(
             report.removed["2_empty_amount"] += 1
             if status == "bad":
                 report.note_unparseable_amount += 1
+            continue
+        # KB-001 §4：销售行是 amount > 0，退款行是 amount < 0，0 元既不是销售也不是退款。
+        if cents == 0:
+            report.removed["7_zero_amount"] += 1
             continue
         qty = parse_qty(row["qty"])
         if qty is None or qty <= 0:

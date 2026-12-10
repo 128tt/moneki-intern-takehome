@@ -236,8 +236,10 @@ def load_document(path: Path) -> Optional[Document]:
         text = parser.text()
         meta = {"title": html_title.split("-")[0].strip() or html_title}
 
+    # 契约 §0：doc_id 指文件名开头的编号，与文件格式无关。
+    # YAML 头里的 doc_id 可能是写错的（文件名 KB-074、头里写 KB-047），以文件名为准。
     match = _DOC_ID.match(path.name)
-    doc_id = str(meta.get("doc_id") or (match.group(1) if match else "")).strip()
+    doc_id = str(match.group(1) if match else (meta.get("doc_id") or "")).strip()
     if not doc_id:
         return None
 

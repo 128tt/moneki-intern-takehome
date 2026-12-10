@@ -1,13 +1,18 @@
 """测试夹具。
 
-检索这块在测试里整个换成固定返回，这样测试就不用跟着知识库一起改，
+检索这块在测试里整个换成固定返回，这样接口冒烟测试就不用跟着知识库一起改，
 跑起来也快。要看真实检索效果直接起服务问两句就行。
+
+注意：这里替换的是**服务实例上的 retriever.search**，不是 `Retriever` 类方法。
+第一轮原来直接改类方法，会把这个进程里所有新建的 Retriever 一起改掉，
+检索相关的回归测试（tests/test_round2.py）就全被它带偏了。
 """
 
 from __future__ import annotations
 
 import os
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -47,5 +52,6 @@ def client(tmp_path_factory):
             coverage=1.0,
         )
 
-    retriever_module.Retriever.search = fake_search
+    service = server.service()
+    service.retriever.search = types.MethodType(fake_search, service.retriever)
     return TestClient(server.app)
